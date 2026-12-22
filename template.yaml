@@ -1,0 +1,247 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: ClinicBot - WhatsApp AI appointment agent (EUM Social + Bedrock + DynamoDB)
+
+Parameters:
+  PhoneNumberId:
+    Type: String
+    Description: WhatsApp phone number ID from AWS End User Messaging Social (phone-number-id-...)
+  ModelId:
+    Type: String
+    Default: global.anthropic.claude-sonnet-4-5-20250929-v1:0
+    Description: Bedrock model or inference profile ID (must be enabled in your account/region)
+  ClinicName:
+    Type: String
+    Default: CityCare Clinic
+  ClinicTimezone:
+    Type: String
+    Default: Asia/Kolkata
+    Description: IANA timezone, e.g. Asia/Kolkata, Asia/Karachi
+  StaffNumbers:
+    Type: String
+    Default: ''
+    Description: Comma-separated staff WhatsApp numbers, digits only with country code (e.g. 919876543210)
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 120
+    MemorySize: 512
+    Environment:
+      Variables:
+        PHONE_NUMBER_ID: !Ref PhoneNumberId
+        MODEL_ID: !Ref ModelId
+        CLINIC_NAME: !Ref ClinicName
+        CLINIC_TZ: !Ref ClinicTimezone
+        STAFF_NUMBERS: !Ref StaffNumbers
+        MEDIA_BUCKET: !Ref MediaBucket
+        DOCTORS_TABLE: !Ref DoctorsTable
+        BOOKINGS_TABLE: !Ref BookingsTable
+        SLOTS_TABLE: !Ref SlotsTable
+        CONV_TABLE: !Ref ConversationsTable
+        PROCESSED_TABLE: !Ref ProcessedTable
+
+Resources:
+  # ---------- Ingress: EUM Social -> SNS -> SQS (+DLQ) ----------
+  IncomingTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: clinicbot-incoming-messages
+
+  IncomingTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref IncomingTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: social-messaging.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref IncomingTopic
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref 'AWS::AccountId'
+
+  IncomingDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  IncomingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 720          # 6x the Lambda timeout
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt IncomingDLQ.Arn
+        maxReceiveCount: 3
+
+  IncomingQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref IncomingQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt IncomingQueue.Arn
+            Condition:
+              ArnEquals:
+                'aws:SourceArn': !Ref IncomingTopic
+
+  IncomingSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref IncomingTopic
+      Protocol: sqs
+      Endpoint: !GetAtt IncomingQueue.Arn
+      RawMessageDelivery: true
+
+  # ---------- Data ----------
+  DoctorsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: doctor_id, AttributeType: S}
+      KeySchema:
+        - {AttributeName: doctor_id, KeyType: HASH}
+
+  BookingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: booking_id, AttributeType: S}
+        - {AttributeName: phone, AttributeType: S}
+        - {AttributeName: status, AttributeType: S}
+        - {AttributeName: start_utc, AttributeType: S}
+      KeySchema:
+        - {AttributeName: booking_id, KeyType: HASH}
+      GlobalSecondaryIndexes:
+        - IndexName: ByPhone
+          KeySchema:
+            - {AttributeName: phone, KeyType: HASH}
+            - {AttributeName: start_utc, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+        - IndexName: ByStatus
+          KeySchema:
+            - {AttributeName: status, KeyType: HASH}
+            - {AttributeName: start_utc, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+
+  # One item per doctor+date+time. Conditional put = no double booking.
+  SlotsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+
+  ConversationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: phone, AttributeType: S}
+      KeySchema:
+        - {AttributeName: phone, KeyType: HASH}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+
+  ProcessedTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: msg_id, AttributeType: S}
+      KeySchema:
+        - {AttributeName: msg_id, KeyType: HASH}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - {Id: expire-voice-notes, Status: Enabled, ExpirationInDays: 1}
+
+  # ---------- Compute ----------
+  AgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handler.handler
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref DoctorsTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref BookingsTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref SlotsTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref ConversationsTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref ProcessedTable}
+        - S3CrudPolicy: {BucketName: !Ref MediaBucket}
+        - Statement:
+            - Effect: Allow
+              Action:
+                - social-messaging:SendWhatsAppMessage
+                - social-messaging:GetWhatsAppMessageMedia
+              Resource: '*'
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource:
+                - 'arn:aws:bedrock:*::foundation-model/*'
+                - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*'
+            - Effect: Allow
+              Action:
+                - transcribe:StartTranscriptionJob
+                - transcribe:GetTranscriptionJob
+              Resource: '*'
+      Events:
+        Incoming:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt IncomingQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 10
+
+  ReminderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: reminders.handler
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref BookingsTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref ConversationsTable}
+        - Statement:
+            - Effect: Allow
+              Action: social-messaging:SendWhatsAppMessage
+              Resource: '*'
+      Events:
+        Sweep:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+
+Outputs:
+  TopicArn:
+    Value: !Ref IncomingTopic
+  DoctorsTableName:
+    Value: !Ref DoctorsTable
+  QueueUrl:
+    Value: !Ref IncomingQueue
+  DeadLetterQueueUrl:
+    Value: !Ref IncomingDLQ
